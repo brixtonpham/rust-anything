@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `analyze` also flags Ruby `/=` and `%=` as `Division and modulo` and `**=` and `<<=` as
+  `Integer width and overflow`, alongside `/`, `%`, `**` and `<<`.
 - A whole-repository audit for implicit state machines, following Tobi Lütke's advice (list every
   state machine, model it in TLA+), read every line of `src/`, `tests/`, CI and the scripts,
   modelled the risky ones with [everystate](https://github.com/mattzcarey/everystate) by
