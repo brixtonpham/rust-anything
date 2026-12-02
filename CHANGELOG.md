@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The MCP server's `initialize` answers with the client's `protocolVersion` only when it speaks
+  it (`2025-06-18`, `2025-03-26` or `2024-11-05`), and with `2025-06-18` otherwise. Before, it
+  echoed any string, so a client asking for `1999-01-01` or a newer revision was told the server
+  spoke it (#1215 by @brixtonpham).
 - `rust-anything obligations <repo>` lists what the original offers (exports, commands, flags,
   routes, environment variables, error paths) and the places it could not enumerate, and writes
   `rust/OBLIGATIONS.json` with `--write`. `--evidence` links each item to the recorded cases that
