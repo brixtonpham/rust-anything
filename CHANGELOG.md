@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Python bridge: a class method or constructor helper can no longer clash with a top-level function
+  or another class (`Square.area` next to `square_area`, `Square.__init__` next to `square_new`,
+  `Grid.cell_count` next to `GridCell.count`, or `Box.area` next to `box_area`). Class helpers now
+  live as associated functions inside an `impl <Class>` block instead of top-level functions; Python
+  callers stay unchanged (#1502).
 - `docs/faq.md`, `docs/STATUS.md`, `docs/languages.md`, their Tamil copies and the skill's Swift
   notes (`languages/swift.md`) no longer list `bench` among what Swift lacks: `bench` has timed
   Swift crates since #1052. The Swift row of `docs/STATUS.md` names `bench` among what was tested in
