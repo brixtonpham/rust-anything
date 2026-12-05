@@ -328,7 +328,11 @@ fn clock_and_random(lang: Lang) -> &'static [&'static str] {
         Lang::Ruby => &[
             "Time.now",
             "Time.new",
+            "Time.current",
             "Date.today",
+            // `Time.now` does not match inside `DateTime.now`, as a match starts at a name.
+            "DateTime.now",
+            "Process.clock_gettime",
             "rand(",
             "Random.",
             "SecureRandom",
@@ -771,7 +775,10 @@ fn after_member_operator(before: &str) -> bool {
     let Some(head) = before.strip_suffix("::") else {
         return false;
     };
-    let head = head.trim_end();
+    // Only horizontal spaces on the same line belong to `Class ::method`; a leading `::` on a new
+    // line or after a keyword (`def self.f\n  ::DateTime.now`, `return ::DateTime.now`) names the
+    // root namespace.
+    let head = head.trim_end_matches([' ', '\t']);
     let start = head
         .char_indices()
         .rev()
@@ -779,7 +786,11 @@ fn after_member_operator(before: &str) -> bool {
         .last()
         .map_or(head.len(), |(i, _)| i);
     let owner = &head[start..];
-    !owner.is_empty() && !matches!(owner, "global" | "Kernel" | "Random")
+    !owner.is_empty()
+        && !matches!(
+            owner,
+            "global" | "Kernel" | "Random" | "return" | "then" | "else" | "when" | "or" | "and"
+        )
 }
 const SYSTEM_NAMESPACES: &[&str] = &["System.IO.", "System.Diagnostics.", "System."];
 
@@ -1943,6 +1954,42 @@ mod tests {
             );
         }
         assert!(reason(Lang::Ruby, &[], "def self.roll\n  Random::rand(6)\nend\n").is_some());
+        for (body, needle) in [
+            ("DateTime.now.strftime('%Y-%m-%d')", "DateTime.now"),
+            ("::DateTime.now", "DateTime.now"),
+            ("return ::DateTime.now", "DateTime.now"),
+            (
+                "Process.clock_gettime(Process::CLOCK_MONOTONIC)",
+                "Process.clock_gettime",
+            ),
+            (
+                "::Process.clock_gettime Process::CLOCK_MONOTONIC",
+                "Process.clock_gettime",
+            ),
+            ("Time.current.strftime('%Y-%m-%d')", "Time.current"),
+            ("::Time.current", "Time.current"),
+        ] {
+            let code = format!("def self.f\n  {body}\nend\n");
+            let why = reason(Lang::Ruby, &[], &code);
+            assert!(
+                why.as_deref()
+                    .is_some_and(|w| w.contains("clock") && w.contains(needle)),
+                "{body}: {why:?}"
+            );
+        }
+        for body in [
+            "MyDateTime.now",
+            "my_time.current",
+            "MyTime.current",
+            "other_process.clock_gettime(Process::CLOCK_MONOTONIC)",
+            "OtherProcess.clock_gettime(Process::CLOCK_MONOTONIC)",
+            "Foo::DateTime.now",
+            "Foo::Process.clock_gettime(Process::CLOCK_MONOTONIC)",
+            "Foo::Time.current",
+        ] {
+            let code = format!("def self.f\n  {body}\nend\n");
+            assert_eq!(reason(Lang::Ruby, &[], &code), None, "{body}");
+        }
         for (lang, code) in [
             (
                 Lang::Kotlin,
@@ -2221,6 +2268,42 @@ mod tests {
             (
                 Lang::Ruby,
                 "x.rb",
+                "module M\n  def self.f\n    DateTime.now.year\n  end\nend\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Ruby,
+                "x.rb",
+                "module M\n  def self.f\n    Process.clock_gettime(Process::CLOCK_MONOTONIC)\n  end\nend\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Ruby,
+                "x.rb",
+                "module M\n  def self.f\n    Time.current.year\n  end\nend\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Ruby,
+                "x.rb",
+                "module M\n  def self.f\n    ::DateTime.now.year\n  end\nend\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Ruby,
+                "x.rb",
+                "module M\n  def self.f\n    ::Process.clock_gettime Process::CLOCK_MONOTONIC\n  end\nend\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Ruby,
+                "x.rb",
+                "module M\n  def self.f\n    ::Time.current.year\n  end\nend\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Ruby,
+                "x.rb",
                 "module M\n  def self.f\n    Time.new.year\n  end\nend\n",
                 Risk::ClockAndRandom,
             ),
@@ -2426,6 +2509,14 @@ mod tests {
             "module A\n  def self.weekday(y, m, d)\n    Time.new(y, m, d).wday\n  end\nend\n",
             "module A\n  def self.y2k\n    Time.new 2000, 1, 1\n  end\nend\n",
             "module A\n  def self.y2k\n    Time.new (2000)\n  end\nend\n",
+            "module A\n  def self.t\n    MyDateTime.now\n  end\nend\n",
+            "module A\n  def self.t\n    my_time.current\n  end\nend\n",
+            "module A\n  def self.t\n    MyTime.current\n  end\nend\n",
+            "module A\n  def self.t\n    other_process.clock_gettime(Process::CLOCK_MONOTONIC)\n  end\nend\n",
+            "module A\n  def self.t\n    OtherProcess.clock_gettime(Process::CLOCK_MONOTONIC)\n  end\nend\n",
+            "module A\n  def self.t\n    Foo::DateTime.now\n  end\nend\n",
+            "module A\n  def self.t\n    Foo::Process.clock_gettime(Process::CLOCK_MONOTONIC)\n  end\nend\n",
+            "module A\n  def self.t\n    Foo::Time.current\n  end\nend\n",
         ] {
             let facts = crate::lang::scan(Lang::Ruby, "x.rb", code);
             assert!(
