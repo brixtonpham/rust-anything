@@ -1247,6 +1247,35 @@ fn switching_a_ts_unit_on_does_not_create_error_paths_from_the_enable_block() {
 }
 
 #[test]
+fn bridging_an_already_enabled_ts_file_records_original_export_lines() {
+    if !common::have("node") {
+        return;
+    }
+    let root = scratch("bridge-enabled-lines", "mini");
+    let first_dir = bridged(&root, "packages/a/src/util.ts", "util-rs", &[]);
+    let first = bridge::Manifest::load(&first_dir).unwrap();
+    stand_in_node(&first_dir, &["rangeOf", "words", "count"]);
+    enable::enable(&first_dir).unwrap();
+
+    let second_dir = bridged(&root, "packages/a/src/util.ts", "util-rs-2", &[]);
+    let second = bridge::Manifest::load(&second_dir).unwrap();
+    let first_lines: Vec<(String, u32)> = first
+        .exports
+        .iter()
+        .map(|f| (f.name.clone(), f.line))
+        .collect();
+    let second_lines: Vec<(String, u32)> = second
+        .exports
+        .iter()
+        .map(|f| (f.name.clone(), f.line))
+        .collect();
+    assert_eq!(second_lines, first_lines);
+
+    enable::disable(&first_dir).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn enable_says_the_module_does_not_load_instead_of_printing_on() {
     // The block falls back to the original on any load error. A unit shipped without its module
     // therefore runs the original everywhere, and `enable` used to say "On".

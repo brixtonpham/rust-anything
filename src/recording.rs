@@ -77,7 +77,16 @@ pub(crate) fn original_text(file: &Path) -> Option<String> {
     Some(strip_enable_blocks(text))
 }
 
-fn strip_enable_blocks(mut text: String) -> String {
+/// Like `original_text`, plus the number of lines removed by stripping `enable` blocks.
+pub(crate) fn original_text_with_shift(file: &Path) -> Option<(String, usize)> {
+    let raw = std::fs::read_to_string(file).ok()?;
+    let raw_lines = raw.lines().count();
+    let orig = strip_enable_blocks(raw);
+    let shift = raw_lines.saturating_sub(orig.lines().count());
+    Some((orig, shift))
+}
+
+pub(crate) fn strip_enable_blocks(mut text: String) -> String {
     while let Some(owner) = last_block_owner(&text)
         && let Some(restored) = crate::enable::remove(&text, &owner)
     {

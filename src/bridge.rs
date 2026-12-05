@@ -1115,7 +1115,7 @@ impl TypeCache {
         let text = match text {
             Some(text) => text,
             None => {
-                read = std::fs::read_to_string(root.join(file)).ok()?;
+                read = crate::recording::original_text(&root.join(file))?;
                 &read
             }
         };
@@ -2018,8 +2018,9 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         if file.ends_with(".vue") || file.ends_with(".svelte") || file.ends_with(".astro") {
             continue;
         }
-        let text =
-            std::fs::read_to_string(root.join(file)).with_context(|| format!("reading {file}"))?;
+        let text = crate::recording::strip_enable_blocks(
+            std::fs::read_to_string(root.join(file)).with_context(|| format!("reading {file}"))?,
+        );
         if lang != crate::lang::Lang::Ts {
             let (functions, foreign_classes) = crate::lang::exports(lang, file, &text);
             if lang == crate::lang::Lang::Php {

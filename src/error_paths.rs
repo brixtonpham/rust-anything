@@ -287,6 +287,50 @@ pub struct RaiseSite {
     pub text: String,
 }
 
+/// Whether `line` contains `ident` as a standalone identifier token.
+fn line_contains_ident(line: &str, ident: &str) -> bool {
+    let ident = ident.rsplit('.').next().unwrap_or(ident);
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = line[offset..].find(ident) {
+        let start = offset + pos;
+        let end = start + ident.len();
+        let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Resolve an export's 0-based start line in `lines` (stripped of `enable` blocks).
+/// Handles both normal manifests (original coordinates) and legacy manifests created
+/// from an already-enabled file whose saved line numbers include `shift` block lines.
+fn resolve_export_start(lines: &[&str], name: &str, line: u32, shift: usize) -> usize {
+    let start = (line as usize).saturating_sub(1);
+    if shift > 0
+        && let Some(shifted) = start.checked_sub(shift)
+        && !lines
+            .get(start)
+            .is_some_and(|l| line_contains_ident(l, name))
+        && lines
+            .get(shifted)
+            .is_some_and(|l| line_contains_ident(l, name))
+    {
+        return shifted;
+    }
+    start
+}
+
 /// Every place where each export fails on purpose (`raises` keeps only the first of each). The
 /// exports of one file come together, so the file is read and cleaned of its block comments once
 /// for all of them.
@@ -298,13 +342,14 @@ pub fn raise_sites(lang: Lang, root: &Path, exports: &[(String, String, u32)]) -
     let mut out = Vec::new();
     for same_file in exports.chunk_by(|a, b| a.1 == b.1) {
         let file = &same_file[0].1;
-        let Some(text) = crate::recording::original_text(&root.join(file)) else {
+        let Some((text, shift)) = crate::recording::original_text_with_shift(&root.join(file))
+        else {
             continue;
         };
         let lines: Vec<&str> = text.lines().collect();
         let code = outside_block_comments(lang, &lines);
         for (name, _, line) in same_file {
-            let start = (*line as usize).saturating_sub(1);
+            let start = resolve_export_start(&lines, name, *line, shift);
             for at in raise_lines(lang, &lines, &code, body(lang, &lines, start)) {
                 out.push(RaiseSite {
                     export: name.clone(),
@@ -327,13 +372,14 @@ pub fn raises(lang: Lang, root: &Path, exports: &[(String, String, u32)]) -> Vec
     let mut out = Vec::new();
     for same_file in exports.chunk_by(|a, b| a.1 == b.1) {
         let file = &same_file[0].1;
-        let Some(text) = crate::recording::original_text(&root.join(file)) else {
+        let Some((text, shift)) = crate::recording::original_text_with_shift(&root.join(file))
+        else {
             continue;
         };
         let lines: Vec<&str> = text.lines().collect();
         let code = outside_block_comments(lang, &lines);
         for (name, _, line) in same_file {
-            let start = (*line as usize).saturating_sub(1);
+            let start = resolve_export_start(&lines, name, *line, shift);
             if start >= lines.len() {
                 continue;
             }
@@ -934,6 +980,36 @@ mod tests {
                 export: "div".to_string(),
                 file: "calc.ts".to_string(),
                 line: 5,
+                text: "if (b === 0) throw new Error('zero');".to_string(),
+            }]
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn raises_and_raise_sites_handle_legacy_enabled_manifest_lines() {
+        let dir = crate::app::temp_dir("error-paths-legacy-enabled").unwrap();
+        let block = "// >>> rust-anything: calc-rs is on. `rust-anything disable rust/calc-rs` removes this block.\nconst __a = 1;\nconst __b = 2;\nconst __c = 3;\nconst __d = 4;\n// <<< rust-anything: calc-rs\n";
+        assert_eq!(block.lines().count(), 6);
+        let original = "export function div(a: number, b: number): number {\n  if (b === 0) throw new Error('zero');\n  return a / b;\n}\n";
+        std::fs::write(dir.join("short.ts"), format!("{block}{original}")).unwrap();
+
+        // Legacy manifest created from the enabled file saved `div` at line 7 (past EOF once stripped).
+        let legacy_exports = vec![("div".to_string(), "short.ts".to_string(), 7)];
+        assert_eq!(
+            raises(Lang::Ts, &dir, &legacy_exports),
+            vec![Raise {
+                export: "div".to_string(),
+                site: "short.ts:2".to_string(),
+            }]
+        );
+        assert_eq!(
+            raise_sites(Lang::Ts, &dir, &legacy_exports),
+            vec![RaiseSite {
+                export: "div".to_string(),
+                file: "short.ts".to_string(),
+                line: 2,
                 text: "if (b === 0) throw new Error('zero');".to_string(),
             }]
         );
