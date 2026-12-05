@@ -287,46 +287,19 @@ pub struct RaiseSite {
     pub text: String,
 }
 
-/// Whether `line` contains `ident` as a standalone identifier token.
-fn line_contains_ident(line: &str, ident: &str) -> bool {
-    let ident = ident.rsplit('.').next().unwrap_or(ident);
-    if ident.is_empty() {
-        return false;
-    }
-    let bytes = line.as_bytes();
-    let mut offset = 0;
-    while let Some(pos) = line[offset..].find(ident) {
-        let start = offset + pos;
-        let end = start + ident.len();
-        let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-        let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
-        if before_ok && after_ok {
-            return true;
-        }
-        offset = start + 1;
-    }
-    false
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
 /// Resolve an export's 0-based start line in `lines` (stripped of `enable` blocks).
-/// Handles both normal manifests (original coordinates) and legacy manifests created
-/// from an already-enabled file whose saved line numbers include `shift` block lines.
-fn resolve_export_start(lines: &[&str], name: &str, line: u32, shift: usize) -> usize {
+/// Uses the real AST export declarations (`parsed`) so both original-coordinate manifests
+/// and legacy manifests created from an enabled file (`line == orig_line + shift`) resolve
+/// accurately without string-matching comments, recursive calls, or re-exports.
+fn resolve_export_start(parsed: &[(String, u32)], name: &str, line: u32, shift: usize) -> usize {
     let start = (line as usize).saturating_sub(1);
-    if shift > 0
-        && let Some(shifted) = start.checked_sub(shift)
-        && !lines
-            .get(start)
-            .is_some_and(|l| line_contains_ident(l, name))
-        && lines
-            .get(shifted)
-            .is_some_and(|l| line_contains_ident(l, name))
+    let shift_u32 = u32::try_from(shift).unwrap_or(u32::MAX);
+    if shift_u32 > 0
+        && let Some(shifted) = line.checked_sub(shift_u32)
+        && !parsed.iter().any(|(n, l)| n == name && *l == line)
+        && parsed.iter().any(|(n, l)| n == name && *l == shifted)
     {
-        return shifted;
+        return (shifted as usize).saturating_sub(1);
     }
     start
 }
@@ -346,10 +319,15 @@ pub fn raise_sites(lang: Lang, root: &Path, exports: &[(String, String, u32)]) -
         else {
             continue;
         };
+        let parsed = if shift > 0 {
+            crate::bridge::export_lines(lang, file, &text)
+        } else {
+            Vec::new()
+        };
         let lines: Vec<&str> = text.lines().collect();
         let code = outside_block_comments(lang, &lines);
         for (name, _, line) in same_file {
-            let start = resolve_export_start(&lines, name, *line, shift);
+            let start = resolve_export_start(&parsed, name, *line, shift);
             for at in raise_lines(lang, &lines, &code, body(lang, &lines, start)) {
                 out.push(RaiseSite {
                     export: name.clone(),
@@ -376,10 +354,15 @@ pub fn raises(lang: Lang, root: &Path, exports: &[(String, String, u32)]) -> Vec
         else {
             continue;
         };
+        let parsed = if shift > 0 {
+            crate::bridge::export_lines(lang, file, &text)
+        } else {
+            Vec::new()
+        };
         let lines: Vec<&str> = text.lines().collect();
         let code = outside_block_comments(lang, &lines);
         for (name, _, line) in same_file {
-            let start = resolve_export_start(&lines, name, *line, shift);
+            let start = resolve_export_start(&parsed, name, *line, shift);
             if start >= lines.len() {
                 continue;
             }
@@ -1012,6 +995,28 @@ mod tests {
                 line: 2,
                 text: "if (b === 0) throw new Error('zero');".to_string(),
             }]
+        );
+
+        // Non-ASCII identifier and re-export preceded by a comment mentioning the alias:
+        // must not panic on UTF-8 boundaries or mis-shift original coordinates onto the comment.
+        let alias_src = "// exposed\nconst pad1 = 1;\nconst pad2 = 2;\nconst pad3 = 3;\nconst pad4 = 4;\nconst pad5 = 5;\nfunction inner(n: number): number {\n  if (n < 0) throw new Error('neg');\n  return n;\n}\nexport { inner as exposed };\nfunction xé(): number { return 1; }\nexport function é(n: number): number {\n  if (n === 0) throw new Error('zero');\n  return xé() + n;\n}\n";
+        std::fs::write(dir.join("alias.ts"), format!("{block}{alias_src}")).unwrap();
+        let orig_exports = vec![
+            ("exposed".to_string(), "alias.ts".to_string(), 7),
+            ("é".to_string(), "alias.ts".to_string(), 13),
+        ];
+        assert_eq!(
+            raises(Lang::Ts, &dir, &orig_exports),
+            vec![
+                Raise {
+                    export: "exposed".to_string(),
+                    site: "alias.ts:8".to_string(),
+                },
+                Raise {
+                    export: "é".to_string(),
+                    site: "alias.ts:14".to_string(),
+                },
+            ]
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
