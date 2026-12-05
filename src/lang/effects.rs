@@ -757,8 +757,11 @@ fn find_all<'a>(lang: Lang, hay: &'a str, needle: &'a str) -> impl Iterator<Item
             || after_member_operator(lang, &hay[..i]))
             && !after_system_namespace(&hay[..i]);
         let rest = &hay[i + needle.len()..];
-        let longer = ((method || now) && rest.starts_with(is_ident))
-            || (ruby_member && rest.starts_with(|c| is_ident(c) || matches!(c, '?' | '!')));
+        let ruby_suffix = rest.starts_with(is_ident)
+            || rest.starts_with('?')
+            || (rest.starts_with('!') && !rest.starts_with("!=") && !rest.starts_with("!~"));
+        let longer =
+            ((method || now) && rest.starts_with(is_ident)) || (ruby_member && ruby_suffix);
         let fixed = now && passes_arguments(rest);
         ((!continues || needle.starts_with('$')) && !longer && !fixed).then_some(i)
     })
@@ -780,15 +783,14 @@ fn after_member_operator(lang: Lang, before: &str) -> bool {
     let Some(head) = before.strip_suffix("::") else {
         return false;
     };
-    // In Ruby, a leading `::` on a new line (`def self.f\n  ::DateTime.now`) or after an
-    // expression-introducing keyword (`if ::DateTime.now.year > 2000`, `return ::DateTime.now`)
-    // names the root namespace; other languages such as PHP allow newlines before `::`
-    // (`Calendar\n    ::time()`).
-    let head = if lang == Lang::Ruby {
-        head.trim_end_matches([' ', '\t'])
-    } else {
-        head.trim_end()
-    };
+    // In Ruby, `::` preceded by whitespace (newline, space, or tab) is always the unary root
+    // constant operator (`::DateTime.now`, `if ::DateTime.now`, `sprintf ::DateTime.now.to_s`),
+    // never a namespace lookup on the preceding token. Other languages such as PHP allow
+    // whitespace/newlines before `::` (`Calendar ::time()`, `Calendar\n    ::time()`).
+    if lang == Lang::Ruby && (head.is_empty() || head.ends_with(char::is_whitespace)) {
+        return false;
+    }
+    let head = head.trim_end();
     let start = head
         .char_indices()
         .rev()
@@ -796,28 +798,7 @@ fn after_member_operator(lang: Lang, before: &str) -> bool {
         .last()
         .map_or(head.len(), |(i, _)| i);
     let owner = &head[start..];
-    if owner.is_empty() || matches!(owner, "global" | "Kernel" | "Random") {
-        return false;
-    }
-    !(lang == Lang::Ruby
-        && matches!(
-            owner,
-            "if" | "unless"
-                | "elsif"
-                | "else"
-                | "then"
-                | "when"
-                | "case"
-                | "while"
-                | "until"
-                | "return"
-                | "and"
-                | "or"
-                | "not"
-                | "in"
-                | "yield"
-                | "rescue"
-        ))
+    !owner.is_empty() && !matches!(owner, "global" | "Kernel" | "Random")
 }
 const SYSTEM_NAMESPACES: &[&str] = &["System.IO.", "System.Diagnostics.", "System."];
 
@@ -1993,6 +1974,8 @@ mod tests {
             ("DateTime.now.strftime('%Y-%m-%d')", "DateTime.now"),
             ("::DateTime.now", "DateTime.now"),
             ("return ::DateTime.now", "DateTime.now"),
+            ("sprintf ::DateTime.now.to_s", "DateTime.now"),
+            ("Time.now!=Time.at(0)", "Time.now"),
             (
                 "if ::DateTime.now.year > 2000\n    1\n  end",
                 "DateTime.now",
@@ -2030,6 +2013,7 @@ mod tests {
             "DateTime.nowhere",
             "Process.clock_gettime_cached(Process::CLOCK_MONOTONIC)",
             "Time.current?",
+            "Time.current!",
             "DateTime.now?",
         ] {
             let code = format!("def self.f\n  {body}\nend\n");
@@ -2344,6 +2328,18 @@ mod tests {
                 Lang::Ruby,
                 "x.rb",
                 "module M\n  def self.f\n    ::Time.current.year\n  end\nend\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Ruby,
+                "x.rb",
+                "module M\n  def self.f\n    sprintf ::DateTime.now.to_s\n  end\nend\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Ruby,
+                "x.rb",
+                "module M\n  def self.f\n    Time.now!=Time.at(0)\n  end\nend\n",
                 Risk::ClockAndRandom,
             ),
             (
