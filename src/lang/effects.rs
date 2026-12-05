@@ -739,10 +739,14 @@ fn passes_arguments(rest: &str) -> bool {
 }
 
 /// Positions of `needle` in `hay` that do not continue a longer name before them, nor, for a
-/// method name such as `.sample`, after them (`.sample_rate`, `.samples`). A call of
-/// `NOW_WITHOUT_ARGUMENTS` that passes an argument is not one.
-fn find_all<'a>(hay: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
-    let method = needle.starts_with('.') && needle.chars().next_back().is_some_and(is_ident);
+/// method name such as `.sample` or a Ruby member call (`Time.current`), after them
+/// (`.sample_rate`, `Time.current_offset`). A call of `NOW_WITHOUT_ARGUMENTS` that passes an
+/// argument is not one.
+fn find_all<'a>(lang: Lang, hay: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let ends_ident = needle.chars().next_back().is_some_and(is_ident);
+    let method = needle.starts_with('.') && ends_ident;
+    let ruby_member =
+        lang == Lang::Ruby && !needle.starts_with('.') && needle.contains('.') && ends_ident;
     let now = NOW_WITHOUT_ARGUMENTS.contains(&needle);
     hay.match_indices(needle).filter_map(move |(i, _)| {
         let before = hay[..i].chars().next_back();
@@ -750,10 +754,11 @@ fn find_all<'a>(hay: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 
         // `pprint(` is not `print(`, `x.print(` is not a global print, and neither are
         // `$request->date(` or `ops->time(` (#1397).
         let continues = (before.is_some_and(|c| (is_ident(first) && is_ident(c)) || c == '.')
-            || after_member_operator(&hay[..i]))
+            || after_member_operator(lang, &hay[..i]))
             && !after_system_namespace(&hay[..i]);
         let rest = &hay[i + needle.len()..];
-        let longer = (method || now) && rest.starts_with(is_ident);
+        let longer = ((method || now) && rest.starts_with(is_ident))
+            || (ruby_member && rest.starts_with(|c| is_ident(c) || matches!(c, '?' | '!')));
         let fixed = now && passes_arguments(rest);
         ((!continues || needle.starts_with('$')) && !longer && !fixed).then_some(i)
     })
@@ -765,7 +770,7 @@ fn find_all<'a>(hay: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 
 /// `Kernel::rand` and `Kernel::puts` are the global functions themselves and `Random::rand` is
 /// `Random.rand`, and a `->` with a space before it on its line is a Kotlin or Java arrow
 /// (`{ _ -> Random.nextInt(6) }`), so none of those counts.
-fn after_member_operator(before: &str) -> bool {
+fn after_member_operator(lang: Lang, before: &str) -> bool {
     let before = before.trim_end();
     if let Some(head) = before.strip_suffix("->") {
         let code = head.trim_end();
@@ -775,10 +780,15 @@ fn after_member_operator(before: &str) -> bool {
     let Some(head) = before.strip_suffix("::") else {
         return false;
     };
-    // Only horizontal spaces on the same line belong to `Class ::method`; a leading `::` on a new
-    // line or after a keyword (`def self.f\n  ::DateTime.now`, `return ::DateTime.now`) names the
-    // root namespace.
-    let head = head.trim_end_matches([' ', '\t']);
+    // In Ruby, a leading `::` on a new line (`def self.f\n  ::DateTime.now`) or after an
+    // expression-introducing keyword (`if ::DateTime.now.year > 2000`, `return ::DateTime.now`)
+    // names the root namespace; other languages such as PHP allow newlines before `::`
+    // (`Calendar\n    ::time()`).
+    let head = if lang == Lang::Ruby {
+        head.trim_end_matches([' ', '\t'])
+    } else {
+        head.trim_end()
+    };
     let start = head
         .char_indices()
         .rev()
@@ -786,11 +796,28 @@ fn after_member_operator(before: &str) -> bool {
         .last()
         .map_or(head.len(), |(i, _)| i);
     let owner = &head[start..];
-    !owner.is_empty()
-        && !matches!(
+    if owner.is_empty() || matches!(owner, "global" | "Kernel" | "Random") {
+        return false;
+    }
+    !(lang == Lang::Ruby
+        && matches!(
             owner,
-            "global" | "Kernel" | "Random" | "return" | "then" | "else" | "when" | "or" | "and"
-        )
+            "if" | "unless"
+                | "elsif"
+                | "else"
+                | "then"
+                | "when"
+                | "case"
+                | "while"
+                | "until"
+                | "return"
+                | "and"
+                | "or"
+                | "not"
+                | "in"
+                | "yield"
+                | "rescue"
+        ))
 }
 const SYSTEM_NAMESPACES: &[&str] = &["System.IO.", "System.Diagnostics.", "System."];
 
@@ -869,7 +896,7 @@ fn mutated_param(lang: Lang, params: &[&str], code: &str) -> Option<String> {
             (false, _) => name.to_string(),
         };
         let found = |what: String| Some(format!("mutates its argument `{p}` in place ({what})"));
-        for at in find_all(&hay, &needle) {
+        for at in find_all(lang, &hay, &needle) {
             let after = &hay[at + needle.len()..];
             if after.chars().next().is_some_and(is_ident) {
                 continue;
@@ -940,7 +967,7 @@ fn mutated_param(lang: Lang, params: &[&str], code: &str) -> Option<String> {
         }
         // `del p[0]`, `delete p.x`, `unset($p[0])`
         for pat in [format!("del {needle}"), format!("delete {needle}")] {
-            if find_all(&hay, &pat).any(|at| !hay[at + pat.len()..].starts_with(is_ident)) {
+            if find_all(lang, &hay, &pat).any(|at| !hay[at + pat.len()..].starts_with(is_ident)) {
                 return found("deletes from it".into());
             }
         }
@@ -984,7 +1011,7 @@ fn mutated_param(lang: Lang, params: &[&str], code: &str) -> Option<String> {
         (Lang::Csharp, "Array.Copy("),
     ];
     for (_, f) in FUNCTIONS.iter().filter(|(l, _)| *l == lang) {
-        for at in find_all(code, f) {
+        for at in find_all(lang, code, f) {
             let args = &code[at + f.len()..];
             let first: String = args
                 .trim_start()
@@ -1106,7 +1133,7 @@ pub fn observed(lang: Lang, params: &[&str], code: &str) -> Observed {
         .collect();
     let prints = stdout_printers(lang)
         .iter()
-        .any(|p| find_all(&code, p).any(|at| !writes_elsewhere(lang, call_text(&code, at))));
+        .any(|p| find_all(lang, &code, p).any(|at| !writes_elsewhere(lang, call_text(&code, at))));
     Observed { mutates, prints }
 }
 
@@ -1284,7 +1311,7 @@ fn reason_with(lang: Lang, params: &[&str], code: &str, observed: bool) -> Optio
             } else {
                 n.to_string()
             };
-            find_all(hay, &n)
+            find_all(lang, hay, &n)
                 .next()
                 .map(|_| n.trim_end_matches(['(', ' ', '.']).to_string())
         })
@@ -1321,11 +1348,11 @@ fn reason_with(lang: Lang, params: &[&str], code: &str, observed: bool) -> Optio
         // that observes it.
         if observed
             && stdout_printers(lang).contains(p)
-            && find_all(hay, p).all(|at| !writes_elsewhere(lang, call_text(hay, at)))
+            && find_all(lang, hay, p).all(|at| !writes_elsewhere(lang, call_text(hay, at)))
         {
             continue;
         }
-        if find_all(hay, p).next().is_some() {
+        if find_all(lang, hay, p).next().is_some() {
             return Some(format!(
                 "prints (`{}`): the recording only compares return values, not output",
                 p.trim_end_matches(['(', ' ', '.'])
@@ -1381,7 +1408,7 @@ pub fn scan_risks(lang: Lang, source: &str, facts: &mut crate::ts::scan::FileFac
                 } else {
                     (*needle).to_string()
                 };
-                find_all(hay, &needle).next().is_some()
+                find_all(lang, hay, &needle).next().is_some()
             }) || (*risk == Risk::ClockAndRandom && time_only);
             // The Swift and PowerShell syntax scans already add some of these calls (`Date(`,
             // `Get-Date`): one call is one hit, not one per pass (#1401).
@@ -1429,7 +1456,7 @@ pub fn called_param(lang: Lang, untyped: &[&str], code: &str) -> Option<String> 
                 "hands its parameter `{name}` to a method that calls it: a function value cannot cross the bridge"
             ));
         }
-        let at = find_all(&code, name).find(|&at| {
+        let at = find_all(lang, &code, name).find(|&at| {
             let after = &code[at + name.len()..];
             after.trim_start_matches([' ', '\t']).starts_with('(')
                 && !after.chars().next().is_some_and(is_ident)
@@ -1923,6 +1950,14 @@ mod tests {
             ),
             None
         );
+        assert_eq!(
+            reason(
+                Lang::Php,
+                &[],
+                "function stamp(): int {\n    return Calendar\n        ::time();\n}\n"
+            ),
+            None
+        );
         // Ruby's `Kernel::` is the global function itself.
         assert!(reason(Lang::Ruby, &[], "def self.roll\n  Kernel::rand(6)\nend\n").is_some());
         assert!(
@@ -1959,6 +1994,10 @@ mod tests {
             ("::DateTime.now", "DateTime.now"),
             ("return ::DateTime.now", "DateTime.now"),
             (
+                "if ::DateTime.now.year > 2000\n    1\n  end",
+                "DateTime.now",
+            ),
+            (
                 "Process.clock_gettime(Process::CLOCK_MONOTONIC)",
                 "Process.clock_gettime",
             ),
@@ -1968,6 +2007,7 @@ mod tests {
             ),
             ("Time.current.strftime('%Y-%m-%d')", "Time.current"),
             ("::Time.current", "Time.current"),
+            ("unless ::Time.current.nil?\n    1\n  end", "Time.current"),
         ] {
             let code = format!("def self.f\n  {body}\nend\n");
             let why = reason(Lang::Ruby, &[], &code);
@@ -1986,6 +2026,11 @@ mod tests {
             "Foo::DateTime.now",
             "Foo::Process.clock_gettime(Process::CLOCK_MONOTONIC)",
             "Foo::Time.current",
+            "Time.current_offset",
+            "DateTime.nowhere",
+            "Process.clock_gettime_cached(Process::CLOCK_MONOTONIC)",
+            "Time.current?",
+            "DateTime.now?",
         ] {
             let code = format!("def self.f\n  {body}\nend\n");
             assert_eq!(reason(Lang::Ruby, &[], &code), None, "{body}");
@@ -2517,6 +2562,11 @@ mod tests {
             "module A\n  def self.t\n    Foo::DateTime.now\n  end\nend\n",
             "module A\n  def self.t\n    Foo::Process.clock_gettime(Process::CLOCK_MONOTONIC)\n  end\nend\n",
             "module A\n  def self.t\n    Foo::Time.current\n  end\nend\n",
+            "module A\n  def self.t\n    Time.current_offset\n  end\nend\n",
+            "module A\n  def self.t\n    DateTime.nowhere\n  end\nend\n",
+            "module A\n  def self.t\n    Process.clock_gettime_cached(Process::CLOCK_MONOTONIC)\n  end\nend\n",
+            "module A\n  def self.t\n    Time.current?\n  end\nend\n",
+            "module A\n  def self.t\n    DateTime.now?\n  end\nend\n",
         ] {
             let facts = crate::lang::scan(Lang::Ruby, "x.rb", code);
             assert!(
