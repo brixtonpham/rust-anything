@@ -557,6 +557,63 @@ fn python_a_recording_without_post_call_state_is_compared_by_return_value_and_sa
     );
 }
 
+#[test]
+fn python_record_and_diff_distinguish_empty_stdout_write_from_no_write() {
+    if common::python().is_none() {
+        return;
+    }
+    let source = format!(
+        "import sys\n\n{}",
+        PY_SOURCE.replace(
+            "def shout(s: str) -> str:\n    print(s)\n    return s.upper()",
+            "def shout(s: str) -> None:\n    if s == 'literal':\n        sys.stdout.write(r'\\udfff')\n    elif s == 'empty':\n        sys.stdout.write('')",
+        )
+    );
+    let inputs = "\
+{\"fn\":\"shout\",\"args\":[\"literal\"]}
+{\"fn\":\"shout\",\"args\":[\"empty\"]}
+{\"fn\":\"shout\",\"args\":[\"silent\"]}
+";
+    let p = project("py-empty-stdout", "m.py", &source, None, Lang::Python);
+    let cases = record(&p, inputs);
+    assert_eq!(case_of(&cases, "shout", 0)["stdout"], r"\udfff");
+    assert_eq!(case_of(&cases, "shout", 1)["stdout"], "");
+    assert!(
+        case_of(&cases, "shout", 2).get("stdout").is_none(),
+        "a call that did not write to stdout must not record stdout"
+    );
+
+    // Skipping the empty write must fail diff instead of passing silently.
+    py_stand_in(
+        &p,
+        "import sys\ndef shout(s):\n    if s == 'literal':\n        sys.stdout.write(r'\\udfff')\n",
+    );
+    let skipped = diff(&p);
+    assert_eq!((skipped.passed, skipped.failed), (2, 1), "{skipped:?}");
+    assert_eq!(skipped.mismatches[0]["args"], serde_json::json!(["empty"]));
+    assert_eq!(skipped.mismatches[0]["expected"]["stdout"], "");
+    assert!(
+        skipped.mismatches[0]["actual"].get("stdout").is_none(),
+        "{:?}",
+        skipped.mismatches[0]
+    );
+
+    // Preserving the empty write (and staying silent on "silent") passes all 3 cases.
+    py_stand_in(&p, &source);
+    let matched = diff(&p);
+    assert_eq!((matched.passed, matched.failed), (3, 0), "{matched:?}");
+
+    // Writing "" on the silent branch must also fail diff.
+    py_stand_in(
+        &p,
+        "import sys\ndef shout(s):\n    sys.stdout.write(r'\\udfff' if s == 'literal' else '')\n",
+    );
+    let extra = diff(&p);
+    assert_eq!((extra.passed, extra.failed), (2, 1), "{extra:?}");
+    assert_eq!(extra.mismatches[0]["args"], serde_json::json!(["silent"]));
+    assert_eq!(extra.mismatches[0]["actual"]["stdout"], "");
+}
+
 // ---- shadow ----------------------------------------------------------------------------------
 
 /// Runs `sortInPlace`, `bump` and `shout` through the generated shadow module in `mode` and

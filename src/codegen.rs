@@ -53,25 +53,56 @@ pub struct PortApi {
     pub uses_json_value: bool,
 }
 
+/// The kind of stdout sink parameter a port function takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StdoutSink {
+    /// `stdout: &mut String`: writes when non-empty.
+    String,
+    /// `stdout: &mut Option<String>`: `Some(text)` writes `text` (including `""`); `None` does not.
+    OptionString,
+}
+
 impl PortFn {
     /// The port takes a parameter by `&mut` (an argument the original changes in place) or a
-    /// `stdout: &mut String` (what the original prints): the bindings hand both back to the
-    /// caller, and the call is not wired, batched or checked by its return value alone.
+    /// `stdout: &mut String` / `stdout: &mut Option<String>` (what the original prints): the
+    /// bindings hand both back to the caller, and the call is not wired, batched or checked by
+    /// its return value alone.
     pub fn has_effects(&self) -> bool {
         self.params
             .iter()
             .any(|(_, t)| t.trim_start().starts_with("&mut "))
     }
 
+    /// Which stdout sink kind a `(name, type)` pair represents, if any.
+    /// It is the port's parameter, not the caller's: the bindings fill it themselves.
+    pub fn stdout_sink_kind(name: &str, ty: &str) -> Option<StdoutSink> {
+        if name != "stdout" {
+            return None;
+        }
+        match ty.trim() {
+            "&mut String" => Some(StdoutSink::String),
+            "&mut Option<String>" => Some(StdoutSink::OptionString),
+            _ => None,
+        }
+    }
+
     /// Whether a `(name, type)` pair is the sink the port writes what the original prints to.
     /// It is the port's parameter, not the caller's: the bindings fill it themselves.
     pub fn is_stdout_sink(name: &str, ty: &str) -> bool {
-        name == "stdout" && ty.trim() == "&mut String"
+        Self::stdout_sink_kind(name, ty).is_some()
     }
 
-    /// The port writes what the original prints to `stdout: &mut String`.
+    /// The stdout sink parameter kind, if this port writes to `stdout`.
+    pub fn stdout_sink(&self) -> Option<StdoutSink> {
+        self.params
+            .iter()
+            .find_map(|(n, t)| Self::stdout_sink_kind(n, t))
+    }
+
+    /// The port writes what the original prints to `stdout: &mut String` or
+    /// `stdout: &mut Option<String>`.
     pub fn prints(&self) -> bool {
-        self.params.iter().any(|(n, t)| Self::is_stdout_sink(n, t))
+        self.stdout_sink().is_some()
     }
 
     /// The parameters the caller passes, as `(name, type without `&mut`, changed in place)`:

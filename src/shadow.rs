@@ -643,6 +643,8 @@ fn shadow_python(
          \x20       stats[\"mismatches\"] += 1\n        _report(_entry(name, args, snapshot, want, actual))\n\n\n\
          _EFFECTFUL = {effectful}\n\n\n\
          _local = threading.local()\n_lock = threading.Lock()\n_stdout = {{\"proxy\": None, \"users\": 0}}\n\n\n\
+         class _Capture(io.StringIO):\n    def __init__(self):\n        super().__init__()\n        self.wrote = False\n\n\
+         \x20   def write(self, s):\n        n = super().write(s)\n        self.wrote = True\n        return n\n\n\n\
          class _Stdout:\n    def __init__(self, real):\n        self._real = real\n\n\
          \x20   def write(self, text):\n        for buffer, passes in reversed(getattr(_local, \"sinks\", [])):\n            buffer.write(text)\n            if not passes:\n                return len(text)\n        return self._real.write(text)\n\n\
          \x20   def writelines(self, lines):\n        for line in lines:\n            self.write(line)\n\n\
@@ -652,12 +654,12 @@ fn shadow_python(
          \x20       with _lock:\n            _stdout[\"users\"] -= 1\n            if _stdout[\"users\"] == 0:\n                if sys.stdout is _stdout[\"proxy\"]:\n                    sys.stdout = _stdout[\"proxy\"]._real\n                _stdout[\"proxy\"] = None\n\n\n\
          def _call_effectful(module, name, args, kwargs):\n    \"\"\"The original runs on the caller's arguments and prints as usual; Rust runs on copies taken before,\n    with its output held back; both are compared on result, arguments after the call and output.\"\"\"\n\
          \x20   legacy = getattr(_legacy[module], name)\n    try:\n        theirs = copy.deepcopy((args, kwargs))\n    except BaseException:  # noqa: BLE001\n        theirs = None\n\
-         \x20   printed, raised, expected = io.StringIO(), None, None\n    try:\n        with _printed(printed, True):\n            expected = legacy(*args, **kwargs)\n\
+         \x20   printed, raised, expected = _Capture(), None, None\n    try:\n        with _printed(printed, True):\n            expected = legacy(*args, **kwargs)\n\
          \x20   except (KeyboardInterrupt, SystemExit):\n        raise\n    except BaseException as e:  # noqa: BLE001\n        raised = e\n\
          \x20   if theirs is not None:\n        stats[\"calls\"] += 1\n        want = {{\"error\": error_text(raised)}} if raised is not None else {{\"ok\": _encoded(expected)}}\n\
-         \x20       want[\"args_after\"], want[\"stdout\"] = [_encoded(a) for a in args], printed.getvalue()\n        held = io.StringIO()\n        try:\n            with _printed(held, False):\n                got = {{\"ok\": enc(getattr(_native, name)(*theirs[0], **theirs[1]))}}\n\
+         \x20       want[\"args_after\"], want[\"stdout\"] = [_encoded(a) for a in args], printed.getvalue() if printed.wrote else None\n        held = _Capture()\n        try:\n            with _printed(held, False):\n                got = {{\"ok\": enc(getattr(_native, name)(*theirs[0], **theirs[1]))}}\n\
          \x20       except (KeyboardInterrupt, SystemExit):\n            raise\n        except BaseException as e:  # noqa: BLE001\n            got = {{\"error\": error_text(e)}}\n\
-         \x20       got[\"args_after\"], got[\"stdout\"] = [_encoded(a) for a in theirs[0]], held.getvalue()\n\
+         \x20       got[\"args_after\"], got[\"stdout\"] = [_encoded(a) for a in theirs[0]], held.getvalue() if held.wrote else None\n\
          \x20       if canon(want, False) != canon(got, False):\n            stats[\"mismatches\"] += 1\n            _report(_entry(name, list(args), _snapshot(kwargs), want, got))\n\
          \x20   if raised is not None:\n        raise raised\n    return expected\n\n\n\
          def _call(module, name, args, kwargs):\n    legacy = getattr(_legacy[module], name)\n    if _native is None:\n        return legacy(*args, **kwargs)\n\

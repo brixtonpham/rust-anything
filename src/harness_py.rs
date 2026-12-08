@@ -631,6 +631,17 @@ def fields_of(instance, ignore=()):
         return None
 
 
+class _Capture(io.StringIO):
+    def __init__(self):
+        super().__init__()
+        self.wrote = False
+
+    def write(self, s):
+        n = super().write(s)
+        self.wrote = True
+        return n
+
+
 def run_case(mod, c, rename=None):
     if c.get("class"):
         cls = getattr(mod, c["class"])
@@ -664,7 +675,7 @@ def run_case(mod, c, rename=None):
         fn = getattr(mod, c["fn"])
         args = call_args(c["args"], fn)
         before = argument_state(args, kwargs)
-        buffer = io.StringIO()
+        buffer = _Capture()
         with contextlib.redirect_stdout(buffer):
             result = {"ok": enc(fn(*args, **call_kwargs(kwargs, rename)))}
     except (KeyboardInterrupt, SystemExit):
@@ -686,9 +697,8 @@ def post_state(args, kwargs, before, buffer):
     now = argument_state(args, kwargs)
     # The encoding distinguishes True from 1 and retains dictionary insertion order.
     fx = {key: value for key, value in now.items() if canon(value, False) != canon(before[key], False)}
-    printed = buffer.getvalue() if buffer is not None else ""
-    if printed:
-        fx["stdout"] = printed
+    if buffer is not None and buffer.wrote:
+        fx["stdout"] = buffer.getvalue()
     return fx, now
 
 
@@ -886,7 +896,7 @@ def same_effects(expected, actual, before, now, sort):
             want = expected.get(key, before.get(key))
             if canon(want, sort) != canon(now.get(key), sort):
                 return False
-    return expected.get("stdout", "") == actual.get("stdout", "")
+    return expected.get("stdout") == actual.get("stdout")
 
 
 def diff(cases_path, out_path, package_dir, name, key_order, sources_path=None, error_text="classes"):
@@ -936,7 +946,7 @@ def diff(cases_path, out_path, package_dir, name, key_order, sources_path=None, 
                         actual[key] = now.get(key)
                     if key in fx and key not in wanted:
                         expected[key] = before.get(key)
-                if "stdout" in wanted and "stdout" not in actual:
+                if "stdout" in wanted and "stdout" not in actual and wanted["stdout"] != "":
                     actual["stdout"] = ""
                 ok = ok and same_effects(wanted, fx, before, now, sort)
             else:

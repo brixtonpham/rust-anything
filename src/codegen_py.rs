@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 
 use crate::bridge::Manifest;
-use crate::codegen::{Modules, PortApi, PortClass, PortFn, Wire, wire};
+use crate::codegen::{Modules, PortApi, PortClass, PortFn, StdoutSink, Wire, wire};
 use crate::ts::exports::Param;
 
 /// A Python signature for `#[pyo3(signature = ...)]`: optional parameters default to `None`,
@@ -602,8 +602,12 @@ fn effects_binding(m: &Manifest, f: &PortFn) -> String {
     for (n, t, mutable) in &visible {
         body.push_str(&convert(n, t, *mutable));
     }
-    if f.prints() {
-        body.push_str("    let mut stdout = String::new();\n");
+    match f.stdout_sink() {
+        Some(StdoutSink::String) => body.push_str("    let mut stdout = String::new();\n"),
+        Some(StdoutSink::OptionString) => {
+            body.push_str("    let mut stdout: Option<String> = None;\n");
+        }
+        None => {}
     }
     let args: Vec<String> = f
         .params
@@ -643,11 +647,19 @@ fn effects_binding(m: &Manifest, f: &PortFn) -> String {
         "    let after: Vec<Py<PyAny>> = vec![{}];",
         after.join(", ")
     );
-    let printed = if f.prints() { "&stdout" } else { "\"\"" };
+    let printed = match f.stdout_sink() {
+        Some(StdoutSink::String) => format!(
+            "if stdout.is_empty() {{ {token}.None() }} else {{ pyo3::types::PyString::new({token}, &stdout).into_any().unbind() }}"
+        ),
+        Some(StdoutSink::OptionString) => format!(
+            "match &stdout {{ Some(text) => pyo3::types::PyString::new({token}, text).into_any().unbind(), None => {token}.None() }}"
+        ),
+        None => format!("{token}.None()"),
+    };
     body.push_str(&format!(
         "    let exception: Py<PyAny> = match failure {{\n        Some(e) => crate::error(e).into_value({token}).into_any(),\n        None => {token}.None(),\n    }};\n    \
          let items = [\n        ret,\n        pyo3::types::PyList::new({token}, after).map_err(|e| e.to_string())?.into_any().unbind(),\n        \
-         pyo3::types::PyString::new({token}, {printed}).into_any().unbind(),\n        exception,\n    ];\n    \
+         {printed},\n        exception,\n    ];\n    \
          pyo3::types::PyTuple::new({token}, items).map(|t| t.into_any().unbind()).map_err(|e| e.to_string())\n"
     ));
     let names: Vec<&str> = view.params.iter().map(|(n, _)| n.as_str()).collect();
@@ -1246,7 +1258,7 @@ def _effects(fn, changed):
             target = args[position] if position < len(args) else kwargs.get(name)
             if target is not None:
                 _copy_back(target, value)
-        if text:
+        if text is not None:
             _sys.stdout.write(text)
         if exc is not None:
             raise exc
@@ -3073,6 +3085,120 @@ print('ok')
             ran.status.success(),
             "{}",
             String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+
+    #[test]
+    fn effects_wrapper_and_binding_preserve_empty_stdout_writes() {
+        let emit_opt = PortFn {
+            rust_name: "emit".into(),
+            js_name: "emit".into(),
+            params: vec![
+                ("kind".into(), "String".into()),
+                ("stdout".into(), "&mut Option<String>".into()),
+            ],
+            ret: "()".into(),
+            fallible: true,
+            is_async: false,
+        };
+        let emit_str = PortFn {
+            rust_name: "shout".into(),
+            js_name: "shout".into(),
+            params: vec![
+                ("text".into(), "String".into()),
+                ("stdout".into(), "&mut String".into()),
+            ],
+            ret: "()".into(),
+            fallible: false,
+            is_async: false,
+        };
+        assert!(emit_opt.has_effects());
+        assert!(emit_opt.prints());
+        assert_eq!(emit_opt.visible(), vec![("kind", "String", false)]);
+
+        let manifest = verdict_manifest();
+        let api = PortApi {
+            functions: vec![emit_opt, emit_str],
+            ..Default::default()
+        };
+        let modules = Modules {
+            utf16: false,
+            js: false,
+        };
+        let lib = lib_rs(&manifest, &api, &modules).unwrap();
+        assert!(
+            lib.contains("let mut stdout: Option<String> = None;"),
+            "{lib}"
+        );
+        assert!(
+            lib.contains(
+                "match &stdout { Some(text) => pyo3::types::PyString::new(py, text).into_any().unbind(), None => py.None() }"
+            ),
+            "{lib}"
+        );
+        assert!(
+            lib.contains(
+                "if stdout.is_empty() { py.None() } else { pyo3::types::PyString::new(py, &stdout).into_any().unbind() }"
+            ),
+            "{lib}"
+        );
+
+        let script = format!(
+            "{CODEC_PY}\n{}",
+            r#"import contextlib
+
+def raw(mode):
+    if mode == 'empty':
+        return (None, [], '', None)
+    if mode == 'none':
+        return (None, [], None, None)
+    return (None, [], 'hi', None)
+
+wrapped = _effects(raw, ())
+
+class RaisingSink:
+    def __init__(self):
+        self.calls = []
+    def write(self, text):
+        self.calls.append(text)
+        raise BrokenPipeError('test stream')
+
+class AcceptingSink:
+    def __init__(self):
+        self.calls = []
+    def write(self, text):
+        self.calls.append(text)
+        return len(text)
+
+sink = RaisingSink()
+with contextlib.redirect_stdout(sink):
+    try:
+        wrapped('empty')
+        assert False, 'expected BrokenPipeError'
+    except BrokenPipeError:
+        pass
+assert sink.calls == [''], sink.calls
+
+sink = RaisingSink()
+with contextlib.redirect_stdout(sink):
+    wrapped('none')
+assert sink.calls == [], sink.calls
+
+sink = AcceptingSink()
+with contextlib.redirect_stdout(sink):
+    wrapped('empty')
+assert sink.calls == [''], sink.calls
+"#
+        );
+        let out = std::process::Command::new("python3")
+            .args(["-c", &script])
+            .output()
+            .expect("python3 must run");
+        assert!(
+            out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }
