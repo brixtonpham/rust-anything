@@ -29,6 +29,8 @@
   `~/.cursor/mcp.json`, so `doctor` had no skill to check. `setup --remove` deletes the installed
   skill files and removes the directory only when it is empty. `setup` does not install the skill
   for Gemini (#2108).
+- `analyze`: escaped or character-class regex text like `\(?=a\)`, `[(?=]`, and `\\k<name>` is no
+  longer flagged as needing fancy regex features (`Risk::RegexSyntax`).
 
 ## 5.3.1 (2026-12-10)
 
