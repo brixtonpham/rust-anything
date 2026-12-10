@@ -29,6 +29,9 @@
   `~/.cursor/mcp.json`, so `doctor` had no skill to check. `setup --remove` deletes the installed
   skill files and removes the directory only when it is empty. `setup` does not install the skill
   for Gemini (#2108).
+- Swift: comments inside a function signature (`//` or `/* ... */`) are stripped from the stored
+  prototype and parameter/return types, so a multi-line signature with inline comments no longer
+  breaks wrapper generation or type mapping.
 
 ## 5.3.1 (2026-12-10)
 
