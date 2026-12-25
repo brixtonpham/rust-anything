@@ -604,7 +604,10 @@ pub fn lookup(package: &str) -> Option<CrateMatch> {
 /// A PHP type (native or phpdoc: `?int`, `string|null`, `int[]`, `array<string, int>`,
 /// `list<string>`) in the dialect.
 pub fn php_to_ts(t: &str) -> String {
-    let t = t.trim().trim_start_matches('\\');
+    let mut t = t.trim().trim_start_matches('\\');
+    while let Some(inner) = super::strip_outer_parens(t) {
+        t = inner.trim().trim_start_matches('\\');
+    }
     if let Some(inner) = t.strip_prefix('?') {
         return format!("{} | undefined", php_to_ts(inner));
     }
@@ -2991,5 +2994,16 @@ $dyn = preg_match(pattern: "/$re/", subject: $s);
         let facts = scan(r"<?php use \Symfony\Component\{Yaml\Yaml};");
         assert_eq!(facts.imports.len(), 1);
         assert_eq!(facts.imports[0].specifier, r"Symfony\Component\Yaml\Yaml");
+    }
+
+    #[test]
+    fn php_to_ts_unwraps_parenthesized_phpdoc_types() {
+        assert_eq!(php_to_ts("(int|string)[]"), "(int | string)[]");
+        assert_eq!(php_to_ts("(?int)[]"), "(int | undefined)[]");
+        assert_eq!(php_to_ts("(string|null)[]"), "(string | undefined)[]");
+        assert_eq!(php_to_ts("((int|string))[]"), "(int | string)[]");
+        assert_eq!(php_to_ts("(int|string)|bool"), "int | string | boolean");
+        assert_eq!(php_to_ts("(int)|(string)"), "int | string");
+        assert_eq!(php_to_ts("(Foo&Bar)|null"), "unknown | undefined");
     }
 }
