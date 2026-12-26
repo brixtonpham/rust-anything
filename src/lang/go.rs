@@ -40,7 +40,7 @@ pub fn module_path(go_mod: &str) -> Option<String> {
 }
 
 fn module_name(path: &str) -> Option<String> {
-    if path.starts_with('"') {
+    if path.starts_with(['"', '`']) {
         unquote_go_literal(path)
     } else {
         Some(path.to_owned())
@@ -3797,6 +3797,7 @@ fn unquote_go_literal(raw: &str) -> Option<String> {
         b'`' => raw
             .strip_prefix('`')
             .and_then(|s| s.strip_suffix('`'))
+            .filter(|s| !s.contains('`'))
             .map(|s| s.replace('\r', "")),
         b'"' => {
             let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
@@ -6115,5 +6116,25 @@ require golang.org/x/sync v0.8.0
             requirements(go_mod),
             vec!["golang.org/x/sync", "github.com/pkg/errors"]
         );
+    }
+
+    #[test]
+    fn raw_backtick_go_mod_paths() {
+        let go_mod = "\
+module `example.test/raw`//comment
+
+require (
+    `test.invalid/a` v1.0.0
+    `test.invalid/b` v0.2.0 // indirect
+    `unclosed v1.0.0
+    `a`b` v1.0.0
+    `` v1.0.0
+)
+";
+        assert_eq!(module_path(go_mod).as_deref(), Some("example.test/raw"));
+        assert_eq!(requirements(go_mod), vec!["test.invalid/a"]);
+        assert_eq!(module_name("`unclosed"), None);
+        assert_eq!(module_name("`a`b`"), None);
+        assert_eq!(module_name("``").as_deref(), Some(""));
     }
 }
