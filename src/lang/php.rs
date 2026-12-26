@@ -604,10 +604,7 @@ pub fn lookup(package: &str) -> Option<CrateMatch> {
 /// A PHP type (native or phpdoc: `?int`, `string|null`, `int[]`, `array<string, int>`,
 /// `list<string>`) in the dialect.
 pub fn php_to_ts(t: &str) -> String {
-    let mut t = t.trim().trim_start_matches('\\');
-    while let Some(inner) = super::strip_outer_parens(t) {
-        t = inner.trim().trim_start_matches('\\');
-    }
+    let t = unwrap_outer_parens(t.trim().trim_start_matches('\\')).trim_start_matches('\\');
     if let Some(inner) = t.strip_prefix('?') {
         return format!("{} | undefined", php_to_ts(inner));
     }
@@ -653,6 +650,41 @@ pub fn php_to_ts(t: &str) -> String {
     }
 }
 
+fn unwrap_outer_parens(s: &str) -> &str {
+    let mut cur = s.trim();
+    let mut pairs: Vec<&str> = Vec::new();
+    while let Some(inner) = cur
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        cur = inner.trim();
+        pairs.push(cur);
+    }
+    if pairs.is_empty() {
+        return s.trim();
+    }
+    let max_pairs = pairs.len();
+    let mut depth = max_pairs;
+    let mut min_depth = max_pairs;
+    for ch in cur.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return s.trim();
+                };
+                depth = next;
+                min_depth = min_depth.min(depth);
+            }
+            _ => {}
+        }
+    }
+    if depth != max_pairs || min_depth == 0 {
+        return s.trim();
+    }
+    pairs[min_depth - 1]
+}
+
 fn list_of(inner: &str) -> String {
     if inner.contains(' ') {
         format!("({inner})[]")
@@ -661,8 +693,9 @@ fn list_of(inner: &str) -> String {
     }
 }
 
-/// A tag body split into its type and the rest: a type may hold a space (`array<string, int>`),
-/// so the split happens at the first space outside `<>`, `()`, `[]` and `{}`.
+/// A tag body split into its type and the rest: a type may hold a space (`array<string, int>` or
+/// `(int) | bool`), so the split happens at the first space outside `<>`, `()`, `[]` and `{}` that
+/// does not border a union/intersection operator (`|` or `&`).
 fn type_and_rest(rest: &str) -> Option<(&str, &str)> {
     let rest = rest.trim_start();
     if rest.is_empty() {
@@ -674,7 +707,15 @@ fn type_and_rest(rest: &str) -> Option<(&str, &str)> {
             '<' | '(' | '[' | '{' => depth += 1,
             '>' | ')' | ']' | '}' => depth -= 1,
             c if c.is_whitespace() && depth == 0 => {
-                return Some((&rest[..i], rest[i..].trim_start()));
+                let prefix = rest[..i].trim_end();
+                let suffix = rest[i..].trim_start();
+                if prefix.ends_with(['|', '&'])
+                    || suffix.starts_with('|')
+                    || (suffix.starts_with('&') && !suffix[1..].starts_with('$'))
+                {
+                    continue;
+                }
+                return Some((prefix, suffix));
             }
             _ => {}
         }
@@ -3002,8 +3043,28 @@ $dyn = preg_match(pattern: "/$re/", subject: $s);
         assert_eq!(php_to_ts("(?int)[]"), "(int | undefined)[]");
         assert_eq!(php_to_ts("(string|null)[]"), "(string | undefined)[]");
         assert_eq!(php_to_ts("((int|string))[]"), "(int | string)[]");
+        assert_eq!(php_to_ts("((((int|string))))[]"), "(int | string)[]");
         assert_eq!(php_to_ts("(int|string)|bool"), "int | string | boolean");
         assert_eq!(php_to_ts("(int)|(string)"), "int | string");
+        assert_eq!(php_to_ts("((int)|(string))"), "int | string");
         assert_eq!(php_to_ts("(Foo&Bar)|null"), "unknown | undefined");
+    }
+
+    #[test]
+    fn phpdoc_spaced_union_in_return_is_not_truncated() {
+        assert_eq!(type_and_rest("(int) | bool"), Some(("(int) | bool", "")));
+        assert_eq!(
+            type_and_rest("(int) | bool $x description"),
+            Some(("(int) | bool", "$x description"))
+        );
+        let src = r#"<?php
+/**
+ * @return (int) | bool
+ */
+function pick() { return 1; }
+"#;
+        let ex = exports("test.php", src);
+        assert_eq!(ex.len(), 1);
+        assert_eq!(ex[0].returns, "int | boolean");
     }
 }
