@@ -41,7 +41,7 @@ pub fn module_path(go_mod: &str) -> Option<String> {
 
 fn module_name(path: &str) -> Option<String> {
     if path.starts_with(['"', '`']) {
-        unquote_go_literal(path)
+        unquote_go_literal(path).filter(|name| !name.trim().is_empty())
     } else {
         Some(path.to_owned())
     }
@@ -6133,8 +6133,9 @@ require (
 ";
         assert_eq!(module_path(go_mod).as_deref(), Some("example.test/raw"));
         assert_eq!(requirements(go_mod), vec!["test.invalid/a"]);
+        assert_eq!(module_path("module ``"), None);
         assert_eq!(module_name("`unclosed"), None);
         assert_eq!(module_name("`a`b`"), None);
-        assert_eq!(module_name("``").as_deref(), Some(""));
+        assert_eq!(module_name("``"), None);
     }
 }
