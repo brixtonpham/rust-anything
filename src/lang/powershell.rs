@@ -394,14 +394,21 @@ fn command_name(node: Node, source: &str) -> Option<String> {
 
 fn takes_param_value(param: &str) -> bool {
     const VALUE_PARAMS: &str = "-alias -argumentlist -assembly -cimnamespace -cimresourceuri \
-        -cimsession -cmdlet -custompipename -edition -fullyqualifiedname -function \
+        -cimsession -cmdlet -custompipename -edition -function \
         -maximumversion -minimumversion -moduleinfo -prefix -pssession -requiredversion \
         -scope -variable -erroraction -ea -errorvariable -ev -informationaction -infa \
         -informationvariable -iv -outbuffer -ob -outvariable -ov -pipelinevariable -pv \
         -progressaction -proga -warningaction -wa -warningvariable -wv";
-    VALUE_PARAMS
-        .split_ascii_whitespace()
-        .any(|p| param.eq_ignore_ascii_case(p))
+    let name = param.to_ascii_lowercase();
+    // Only infer an abbreviated value parameter when it cannot be a switch.
+    const SWITCHES: &str = "-force -global -asCustomObject -disableNameChecking -passThru -noClobber -useWindowsPowerShell -skipEditionCheck -verbose -debug";
+    let takes = VALUE_PARAMS.split_ascii_whitespace();
+    takes.clone().any(|p| p == name)
+        || (name.len() > 2
+            && takes.clone().any(|p| p.starts_with(&name))
+            && !SWITCHES
+                .split_ascii_whitespace()
+                .any(|p| p.to_ascii_lowercase().starts_with(&name)))
 }
 
 /// The arguments of a command that are not `-Parameter` names (or their values), in order.
@@ -422,7 +429,9 @@ fn command_words<'s>(node: Node, source: &'s str) -> Vec<&'s str> {
                     Some((name, val)) => (name, Some(val)),
                     None => (raw, None),
                 };
-                if pname.eq_ignore_ascii_case("-Name") {
+                if pname.eq_ignore_ascii_case("-Name")
+                    || pname.eq_ignore_ascii_case("-FullyQualifiedName")
+                {
                     if let Some(val) = colon_val.filter(|v| !v.is_empty()) {
                         words.clear();
                         words.push(val.trim().trim_matches(['\'', '"']));
@@ -2380,6 +2389,11 @@ A "quote" and # inside.
     #[test]
     fn import_module_skips_value_taking_parameter_arguments() {
         for (src, expected) in [
+            (
+                "Import-Module -FullyQualifiedName 'Microsoft.PowerShell.Utility'",
+                "Microsoft.PowerShell.Utility",
+            ),
+            ("Import-Module -Func Foo Pester", "Pester"),
             ("Import-Module -RequiredVersion 5.0.0 Pester", "Pester"),
             (
                 "Import-Module -ErrorAction Stop ./Helpers.psm1",
