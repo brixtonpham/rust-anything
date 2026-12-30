@@ -1018,20 +1018,26 @@ fn is_map_expr(mut node: Node<'_>, source: &str, named_maps: &HashSet<&str>) -> 
         node = inner;
     }
     match node.kind() {
-        "composite_literal" => node
+        "composite_literal" | "type_conversion_expression" => node
             .child_by_field_name("type")
             .is_some_and(|t| is_map_type(t, source, named_maps)),
         "call_expression" => {
             let Some(func) = node.child_by_field_name("function") else {
                 return false;
             };
-            if func.kind() == "identifier" && text(func, source) == "make" {
-                return node.child_by_field_name("arguments").is_some_and(|args| {
-                    named_children(args)
-                        .into_iter()
-                        .find(|c| !syntax::is_comment(*c))
-                        .is_some_and(|first| is_map_type(first, source, named_maps))
-                });
+            if func.kind() == "identifier" {
+                let name = text(func, source);
+                if name == "make" {
+                    return node.child_by_field_name("arguments").is_some_and(|args| {
+                        named_children(args)
+                            .into_iter()
+                            .find(|c| !syntax::is_comment(*c))
+                            .is_some_and(|first| is_map_type(first, source, named_maps))
+                    });
+                }
+                if named_maps.contains(name) {
+                    return true;
+                }
             }
             func.kind() == "selector_expression"
                 && func
@@ -6637,6 +6643,10 @@ require golang.org/x/sync v0.8.0
             "package demo\ntype Counts map[string]int\nfunc f() { counts := Counts{\"a\": 1}; for k := range counts { _ = k } }\n",
             "package demo\ntype Counts map[string]int\nfunc f() { for k := range (Counts{\"a\": 1}) { _ = k } }\n",
             "package demo\ntype Counts map[string]int\nfunc f() { c := make(Counts); for k := range c { _ = k } }\n",
+            "package demo\ntype Counts map[string]int\nfunc f(x Counts) { c := map[string]int(x); for k := range c { _ = k } }\n",
+            "package demo\ntype Counts map[string]int\nfunc f(x Counts) { var c = map[string]int(x); for k := range c { _ = k } }\n",
+            "package demo\ntype Counts map[string]int\nfunc f(x Counts) { for k := range map[string]int(x) { _ = k } }\n",
+            "package demo\ntype Counts map[string]int\nfunc f(x map[string]int) { c := Counts(x); for k := range c { _ = k } }\n",
         ] {
             let facts = scan(src);
             assert_eq!(facts.parse_errors, 0, "{src}");
