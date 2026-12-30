@@ -794,7 +794,7 @@ fn regex_pattern_arg<'t>(
         .copied()
         .find(|a| {
             a.child_by_field_name("name")
-                .is_some_and(|n| text(n, source) == "pattern")
+                .is_some_and(|n| text(n, source).trim_start_matches('@') == "pattern")
         })
         .or_else(|| args.get(positional_index).copied())?;
     let name_node = arg.child_by_field_name("name");
@@ -5285,6 +5285,7 @@ class C { bool F(string s) => Regex.IsMatch(s, @"(?<=\"")x"""); }"#;
         for src in [
             r#"class T { Regex F() => new Regex(pattern: @"^\d+$"); }"#,
             r#"class T { bool F(string s) => Regex.IsMatch(input: s, pattern: @"^\d+$"); }"#,
+            r#"class T { bool F(string s) => Regex.IsMatch(@pattern: @"^\d+$", input: s); }"#,
             r#"class T { Regex F() => new Regex(/* digits */ @"^\d+$"); }"#,
             r#"class T { bool F(string s) => Regex.IsMatch(s, /* digits */ @"^\d+$"); }"#,
         ] {
@@ -5300,5 +5301,11 @@ class C { bool F(string s) => Regex.IsMatch(s, @"(?<=\"")x"""); }"#;
         assert_eq!(facts.parse_errors, 0);
         assert!(facts.risks.contains_key(&Risk::RegexSyntax));
         assert!(!facts.risks.contains_key(&Risk::DynamicRegex));
+
+        let escaped_dynamic =
+            r#"class T { bool F(string p) => Regex.IsMatch(@pattern: p, input: "abc"); }"#;
+        let facts = scan(escaped_dynamic);
+        assert_eq!(facts.parse_errors, 0);
+        assert!(facts.risks.contains_key(&Risk::DynamicRegex));
     }
 }
